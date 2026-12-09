@@ -26,10 +26,9 @@ def validate(domain, key):
     return None
 
 async def pump(ws, session, port):
-    async for raw in ws:
-        msg = json.loads(raw)
-        if "request_id" not in msg:
-            continue
+    tasks = set()
+
+    async def handle(msg):
         rid = msg["request_id"]
         url = f"http://127.0.0.1:{port}{msg['path']}"
         headers = {k: v for k, v in (msg.get("headers") or {}).items()
@@ -37,7 +36,9 @@ async def pump(ws, session, port):
         body = base64.b64decode(msg["body"]) if msg.get("body") else None
         log(f"➡️  {msg['method']} {msg['path']}")
         try:
-            async with session.request(msg["method"], url, headers=headers, data=body, allow_redirects=True) as r:
+            async with session.request(msg["method"], url, headers=headers, data=body,
+                                       allow_redirects=True,
+                                       timeout=aiohttp.ClientTimeout(total=55)) as r:
                 data = await r.read()
                 resp = {"type": "response", "request_id": rid, "status": r.status,
                         "headers": dict(r.headers), "body": base64.b64encode(data).decode()}
@@ -47,6 +48,14 @@ async def pump(ws, session, port):
                     "body": base64.b64encode(f"CIDO local error: {e}".encode()).decode()}
         log(f"⬅️  {resp['status']} · {len(base64.b64decode(resp['body']))} байт")
         await ws.send(json.dumps(resp))
+
+    async for raw in ws:
+        msg = json.loads(raw)
+        if "request_id" not in msg:
+            continue
+        t = asyncio.create_task(handle(msg))
+        tasks.add(t)
+        t.add_done_callback(tasks.discard)
 
 async def connect_loop(domain, key, port, server, stop_evt=None):
     async with aiohttp.ClientSession() as session:
