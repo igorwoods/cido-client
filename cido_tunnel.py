@@ -27,6 +27,7 @@ def validate(domain, key):
 
 async def pump(ws, session, port):
     tasks = set()
+    poll_chains = {}
 
     async def handle(msg):
         rid = msg["request_id"]
@@ -53,7 +54,20 @@ async def pump(ws, session, port):
         msg = json.loads(raw)
         if "request_id" not in msg:
             continue
-        t = asyncio.create_task(handle(msg))
+        path = msg.get("path", "")
+        m = re.search(r"[?&]sid=([^&]+)", path)
+        if msg.get("method") == "GET" and "transport=polling" in path and m:
+            sid = m.group(1)
+            prev = poll_chains.get(sid)
+            async def chained(msg=msg, prev=prev):
+                if prev:
+                    try: await prev
+                    except Exception: pass
+                await handle(msg)
+            t = asyncio.create_task(chained())
+            poll_chains[sid] = t
+        else:
+            t = asyncio.create_task(handle(msg))
         tasks.add(t)
         t.add_done_callback(tasks.discard)
 
