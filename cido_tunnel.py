@@ -1,9 +1,10 @@
-import argparse, asyncio, base64, ctypes, datetime, json, os, queue, re, sys, threading
+import argparse, asyncio, base64, ctypes, datetime, json, os, queue, re, subprocess, sys, threading, urllib.request
 import aiohttp, websockets
 from websockets.exceptions import InvalidStatus
 
 APP_NAME = "CIDO Tunnel"
-APP_VERSION = "1.2"
+APP_VERSION = "1.5.0"
+UPDATE_API = "https://api.github.com/repos/igorwoods/cido-client/releases/latest"
 DEFAULT_SERVER = "wss://cido.relaxdev.ru/ws/tunnel"
 CONFIG_PATH = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "CIDO", "config.json")
 _GUI = "--nogui" not in sys.argv
@@ -25,6 +26,30 @@ def validate(domain, key):
         return "Ключ: скопируйте Private Tunnel API Key из панели (кнопка 📋 вставит сама)"
     return None
 
+def ver_tuple(s):
+    nums = re.findall(r"\d+", s or "")
+    return tuple(int(x) for x in (nums + ["0", "0", "0"])[:3])
+
+def fetch_release():
+    req = urllib.request.Request(UPDATE_API, headers={"User-Agent": "CIDO-Tunnel-Updater", "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        data = json.load(r)
+    tag = data.get("tag_name", "")
+    url = next((a.get("browser_download_url") for a in data.get("assets", [])
+                if a.get("name", "").lower().endswith(".exe")), None)
+    return tag, url
+
+def apply_update(url):
+    tmpdir = os.environ.get("TEMP", os.path.expanduser("~"))
+    tmp = os.path.join(tmpdir, "cido_tunnel_new.exe")
+    urllib.request.urlretrieve(url, tmp)
+    exe = sys.executable
+    bat = os.path.join(tmpdir, "cido_update.bat")
+    with open(bat, "w", encoding="utf-8") as f:
+        f.write('@echo off\r\ntimeout /t 2 /nobreak >nul\r\nmove /Y "%s" "%s"\r\nstart "" "%s"\r\ndel "%%~f0"\r\n' % (tmp, exe, exe))
+    subprocess.Popen(["cmd.exe", "/c", bat], creationflags=0x00000008)
+    os._exit(0)
+
 async def pump(ws, session, port):
     tasks = set()
     poll_chains = {}
@@ -38,8 +63,7 @@ async def pump(ws, session, port):
         log(f"➡️  {msg['method']} {msg['path']}")
         try:
             async with session.request(msg["method"], url, headers=headers, data=body,
-                                       allow_redirects=True,
-                                       timeout=aiohttp.ClientTimeout(total=55)) as r:
+                                       allow_redirects=True, timeout=aiohttp.ClientTimeout(total=55)) as r:
                 data = await r.read()
                 resp = {"type": "response", "request_id": rid, "status": r.status,
                         "headers": dict(r.headers), "body": base64.b64encode(data).decode()}
@@ -87,7 +111,7 @@ async def connect_loop(domain, key, port, server, stop_evt=None):
             except asyncio.CancelledError:
                 break
             except InvalidStatus as e:
-                log(f"❌ Сервер отверг рукопожатие: HTTP {e.response.status_code}. Проверьте, что на RelaxDev задеплоена версия с туннелем.")
+                log(f"❌ Сервер отверг рукопожатие: HTTP {e.response.status_code}. Проверьте деплой сервера.")
                 status("error"); return
             except (websockets.ConnectionClosed, OSError) as e:
                 if stop_evt and stop_evt.is_set(): break
@@ -106,7 +130,6 @@ async def console_main():
     if err: sys.exit("❌ " + err)
     await connect_loop(a.domain, a.key, a.port, a.server)
 
-# ---------- GUI: чёткость и тема ----------
 def enable_dpi():
     try: ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except Exception:
@@ -125,22 +148,16 @@ def build_theme(root):
     style.configure("Card.TLabel", background=PANEL, foreground=MUTED, font=("Segoe UI", 10))
     style.configure("Title.TLabel", background=BG, foreground=ACCENT, font=("Segoe UI", 16, "bold"))
     style.configure("Status.TLabel", background=BG, foreground=MUTED, font=("Segoe UI", 11, "bold"))
-    style.configure("TEntry", fieldbackground="#0b1220", foreground=TEXT, insertcolor=TEXT,
-                    padding=8, font=("Consolas", 11), borderwidth=1)
+    style.configure("TEntry", fieldbackground="#0b1220", foreground=TEXT, insertcolor=TEXT, padding=8, font=("Consolas", 11), borderwidth=1)
     style.map("TEntry", bordercolor=[("focus", ACCENT)])
-    style.configure("Accent.TButton", background=ACCENT, foreground="#04121a",
-                    font=("Segoe UI", 11, "bold"), padding=10)
-    style.map("Accent.TButton", background=[("active", "#67e8f9"), ("disabled", "#334155")],
-              foreground=[("disabled", "#8fa3bf")])
+    style.configure("Accent.TButton", background=ACCENT, foreground="#04121a", font=("Segoe UI", 11, "bold"), padding=10)
+    style.map("Accent.TButton", background=[("active", "#67e8f9"), ("disabled", "#334155")], foreground=[("disabled", "#8fa3bf")])
     style.configure("Ghost.TButton", background=PANEL, foreground=TEXT, font=("Segoe UI", 10), padding=8)
-    style.map("Ghost.TButton", background=[("active", "#22334f"), ("disabled", "#101a2c")],
-              foreground=[("disabled", "#5c7089")])
-    style.configure("TCheckbutton", background=PANEL, foreground=MUTED, font=("Segoe UI", 9))
+    style.map("Ghost.TButton", background=[("active", "#22334f"), ("disabled", "#101a2c")], foreground=[("disabled", "#5c7089")])
 
 def add_entry_menu(widget, root):
     import tkinter as tk
-    menu = tk.Menu(root, tearoff=0, bg=PANEL, fg=TEXT, activebackground=ACCENT,
-                   activeforeground="#04121a", font=("Segoe UI", 10))
+    menu = tk.Menu(root, tearoff=0, bg=PANEL, fg=TEXT, activebackground=ACCENT, activeforeground="#04121a", font=("Segoe UI", 10))
     menu.add_command(label="Вырезать", command=lambda: widget.event_generate("<<Cut>>"))
     menu.add_command(label="Копировать", command=lambda: widget.event_generate("<<Copy>>"))
     menu.add_command(label="Вставить", command=lambda: widget.event_generate("<<Paste>>"))
@@ -188,11 +205,11 @@ class App:
         self.root = root; self.engine = TunnelEngine(); self.tray = None; self.key_visible = False
         build_theme(root)
         root.title(f"{APP_NAME} {APP_VERSION}")
-        root.geometry("620x660"); root.minsize(540, 540)
+        root.geometry("620x680"); root.minsize(540, 560)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         outer = ttk.Frame(root); outer.pack(fill="both", expand=True, padx=18, pady=14)
         ttk.Label(outer, text="CIDO TUNNEL", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(outer, text="Обратный туннель локального сервера в сеть CIDO").pack(anchor="w", pady=(2, 8))
+        ttk.Label(outer, text=f"Обратный туннель локального сервера в сеть CIDO · v{APP_VERSION}").pack(anchor="w", pady=(2, 8))
         self.status_var = tk.StringVar(value="⚪ Офлайн")
         self.status_lbl = ttk.Label(outer, textvariable=self.status_var, style="Status.TLabel")
         self.status_lbl.pack(anchor="w")
@@ -205,8 +222,7 @@ class App:
         krow = ttk.Frame(card, style="Card.TFrame"); krow.pack(fill="x", padx=14)
         self.e_key = ttk.Entry(krow, show="*"); self.e_key.pack(side="left", fill="x", expand=True)
         self.e_key.insert(0, cfg.get("key", ""))
-        self.btn_paste = ttk.Button(krow, text="📋", width=4, style="Ghost.TButton", command=self.paste_smart)
-        self.btn_paste.pack(side="left", padx=(6, 0))
+        ttk.Button(krow, text="📋", width=4, style="Ghost.TButton", command=self.paste_smart).pack(side="left", padx=(6, 0))
         self.btn_eye = ttk.Button(krow, text="👁", width=4, style="Ghost.TButton", command=self.toggle_key)
         self.btn_eye.pack(side="left", padx=(4, 0))
         ttk.Label(card, text="Локальный порт", style="Card.TLabel").pack(anchor="w", padx=14, pady=(10, 2))
@@ -220,20 +236,32 @@ class App:
         self.btn_start.pack(side="left", fill="x", expand=True, padx=(0, 6))
         self.btn_stop = ttk.Button(btns, text="■  Остановить", style="Ghost.TButton", state="disabled", command=self.on_stop)
         self.btn_stop.pack(side="left", fill="x", expand=True)
-        ttk.Label(outer, text="Журнал событий").pack(anchor="w", pady=(12, 2))
+        lrow = ttk.Frame(outer); lrow.pack(fill="x", pady=(12, 2))
+        ttk.Label(lrow, text="Журнал событий").pack(side="left")
+        ttk.Button(lrow, text="📋 Копировать лог", style="Ghost.TButton", command=self.copy_log).pack(side="right")
         self.log_box = scrolledtext.ScrolledText(root, height=12, bg="#0b1220", fg="#a5f3cf",
                                                  insertbackground="#a5f3fc", font=("Consolas", 9),
-                                                 state="disabled", relief="flat", highlightthickness=1,
-                                                 highlightbackground="#22334f")
+                                                 relief="flat", highlightthickness=1, highlightbackground="#22334f")
         self.log_box.pack(fill="both", expand=True, padx=18, pady=(0, 14))
+        self.log_box.bind("<Key>", lambda e: None if (e.state & 0x4 and e.keysym.lower() in ("c", "a")) else "break")
+        lm = tk.Menu(root, tearoff=0, bg=PANEL, fg=TEXT, activebackground=ACCENT, activeforeground="#04121a")
+        lm.add_command(label="Копировать выделенное", command=lambda: self.log_box.event_generate("<<Copy>>"))
+        lm.add_command(label="Выделить всё", command=lambda: self.log_box.tag_add("sel", "1.0", "end"))
+        lm.add_command(label="Очистить журнал", command=lambda: self.log_box.delete("1.0", "end"))
+        self.log_box.bind("<Button-3>", lambda e: lm.tk_popup(e.x_root, e.y_root))
         for tag, color in (("err", "#f87171"), ("warn", "#fbbf24"), ("ok", "#4ade80"), ("req", "#7dd3fc")):
             self.log_box.tag_configure(tag, foreground=color)
         self.set_status("offline")
         log("Клиент готов. Скопируйте команду запуска в панели и нажмите 📋 — поля заполнятся сами.")
         self.poll()
+        self.check_update(silent=True)
     def _clean(self, w):
         v = re.sub(r"\s+", "", w.get())
         w.delete(0, "end"); w.insert(0, v)
+    def copy_log(self):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self.log_box.get("1.0", "end"))
+        log("📋 Журнал скопирован в буфер обмена.")
     def poll(self):
         try:
             while True:
@@ -241,9 +269,8 @@ class App:
                 if kind == "log":
                     tag = ("err" if "❌" in payload else "warn" if "⚠️" in payload
                            else "ok" if "✅" in payload else "req" if ("➡️" in payload or "⬅️" in payload) else "")
-                    self.log_box.configure(state="normal")
                     self.log_box.insert("end", payload + "\n", tag)
-                    self.log_box.see("end"); self.log_box.configure(state="disabled")
+                    self.log_box.see("end")
                 else:
                     self.set_status(payload)
         except queue.Empty:
@@ -283,6 +310,45 @@ class App:
         self.set_status("connecting")
         self.engine.start(domain, key, int(port), DEFAULT_SERVER)
     def on_stop(self): self.engine.stop()
+    # ----- ОБНОВЛЕНИЯ -----
+    def check_update(self, silent=False):
+        def work():
+            try: tag, url = fetch_release()
+            except Exception as e:
+                if not silent: log(f"⚠️ Не удалось проверить обновления: {e}")
+                return
+            if not url: return
+            if ver_tuple(tag) > ver_tuple(APP_VERSION):
+                self.root.after(0, lambda: self.show_update(tag, url))
+            elif not silent:
+                log(f"✅ Актуальная версия {APP_VERSION}")
+        threading.Thread(target=work, daemon=True).start()
+    def show_update(self, tag, url):
+        import tkinter as tk
+        from tkinter import ttk
+        forced = ver_tuple(tag)[0] > ver_tuple(APP_VERSION)[0]
+        win = tk.Toplevel(self.root); win.title("Обновление CIDO Tunnel")
+        win.configure(bg=BG); win.geometry("460x220"); win.transient(self.root); win.grab_set()
+        if forced: win.protocol("WM_DELETE_WINDOW", lambda: None)
+        ttk.Label(win, text="Доступна новая версия", style="Title.TLabel").pack(pady=(18, 4))
+        ttk.Label(win, text=f"Установлена {APP_VERSION}, доступна {tag}." + (" Обновление обязательно." if forced else ""),
+                  style="TLabel").pack()
+        row = ttk.Frame(win); row.pack(pady=18)
+        def do_update():
+            log(f"⬇️ Скачиваю {tag} и обновляю файл на месте…")
+            win.destroy()
+            threading.Thread(target=lambda: self._apply(url), daemon=True).start()
+        ttk.Button(row, text="⬇ Обновить сейчас", style="Accent.TButton", command=do_update).pack(side="left", padx=6)
+        if not forced:
+            ttk.Button(row, text="Позже", style="Ghost.TButton", command=win.destroy).pack(side="left", padx=6)
+    def _apply(self, url):
+        try:
+            if not getattr(sys, "frozen", False):
+                log("⚠️ Запуск из исходников: самообновление недоступно, скачайте exe из Releases."); return
+            apply_update(url)
+        except Exception as e:
+            log(f"❌ Обновление не удалось: {e}")
+    # ----- ТРЕЙ -----
     def on_close(self):
         self.root.withdraw(); self.setup_tray()
         log("📥 Свёрнуто в системный трей — туннель продолжает работать.")
@@ -294,6 +360,7 @@ class App:
         d = ImageDraw.Draw(img); d.ellipse([10, 10, 54, 54], fill="#22d3ee"); d.ellipse([24, 24, 40, 40], fill="#0f172a")
         self.tray = pystray.Icon("cido", img, APP_NAME, pystray.Menu(
             pystray.MenuItem("Открыть CIDO Tunnel", lambda i, it: self.root.after(0, self.root.deiconify), default=True),
+            pystray.MenuItem("Проверить обновления", lambda i, it: self.check_update(silent=False)),
             pystray.MenuItem("Остановить туннель", lambda i, it: self.engine.stop()),
             pystray.MenuItem("Выход", self.tray_quit)))
         threading.Thread(target=self.tray.run, daemon=True).start()
